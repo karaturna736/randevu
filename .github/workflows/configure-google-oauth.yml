@@ -9,7 +9,7 @@ concurrency:
 jobs:
   configure:
     runs-on: ubuntu-latest
-    timeout-minutes: 10
+    timeout-minutes: 30
     environment: production
     steps:
       - name: Prepare trusted SSH and secret payload
@@ -50,8 +50,17 @@ jobs:
         run: |
           set -euo pipefail
           remote_payload="/tmp/neta-google-oauth-${GITHUB_RUN_ID}.json"
-          ssh_opts="-o BatchMode=yes -o IdentitiesOnly=yes -o StrictHostKeyChecking=yes -o ConnectTimeout=30"
-          scp $ssh_opts "$OAUTH_PAYLOAD" "$VPS_USER@$VPS_HOST:$remote_payload"
+          ssh_opts="-o BatchMode=yes -o IdentitiesOnly=yes -o StrictHostKeyChecking=yes -o ConnectTimeout=30 -o ServerAliveInterval=15 -o ServerAliveCountMax=3 -o ConnectionAttempts=5"
+          uploaded=0
+          for attempt in 1 2 3; do
+            if timeout 8m scp $ssh_opts "$OAUTH_PAYLOAD" "$VPS_USER@$VPS_HOST:$remote_payload"; then
+              uploaded=1
+              break
+            fi
+            echo "::warning::SSH/SCP attempt ${attempt}/3 failed; retrying in 20 seconds."
+            sleep 20
+          done
+          test "$uploaded" = "1" || { echo "::error::OAuth payload upload failed after three attempts."; exit 1; }
           ssh $ssh_opts "$VPS_USER@$VPS_HOST" "sudo chmod 0600 '$remote_payload' && sudo python3 - '$remote_payload'" <<'PY'
           import json, os, pathlib, re, stat, subprocess, sys, tempfile, urllib.request
           secret_file = pathlib.Path(sys.argv[1])
