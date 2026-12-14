@@ -1,0 +1,109 @@
+name: Configure production Google OAuth
+on:
+  workflow_dispatch:
+permissions:
+  contents: read
+concurrency:
+  group: neta-google-oauth
+  cancel-in-progress: false
+jobs:
+  configure:
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    environment: production
+    steps:
+      - name: Prepare trusted SSH and secret payload
+        env:
+          VPS_HOST: ${{ secrets.VPS_HOST || '94.156.11.79' }}
+          VPS_USER: ${{ secrets.VPS_USER || 'root' }}
+          VPS_KNOWN_HOSTS: ${{ secrets.VPS_KNOWN_HOSTS }}
+          VPS_SSH_PRIVATE_KEY: ${{ secrets.VPS_SSH_PRIVATE_KEY }}
+          GOOGLE_CLIENT_ID: ${{ secrets.GOOGLE_CLIENT_ID }}
+          GOOGLE_CLIENT_SECRET: ${{ secrets.GOOGLE_CLIENT_SECRET }}
+        run: |
+          set -euo pipefail
+          test -n "$VPS_KNOWN_HOSTS"
+          test -n "$VPS_SSH_PRIVATE_KEY"
+          test -n "$GOOGLE_CLIENT_ID"
+          test -n "$GOOGLE_CLIENT_SECRET"
+          install -d -m 0700 "$HOME/.ssh"
+          printf "%s\n" "$VPS_KNOWN_HOSTS" > "$HOME/.ssh/known_hosts"
+          chmod 0600 "$HOME/.ssh/known_hosts"
+          ssh-keygen -F "$VPS_HOST" -f "$HOME/.ssh/known_hosts" >/dev/null
+          printf "%s\n" "$VPS_SSH_PRIVATE_KEY" > "$HOME/.ssh/id_ed25519"
+          chmod 0600 "$HOME/.ssh/id_ed25519"
+          payload="$RUNNER_TEMP/neta-google-oauth-$GITHUB_RUN_ID.json"
+          python3 - "$payload" <<'PY'
+          import json, os, pathlib, sys
+          values = {"GOOGLE_CLIENT_ID": os.environ["GOOGLE_CLIENT_ID"], "GOOGLE_CLIENT_SECRET": os.environ["GOOGLE_CLIENT_SECRET"]}
+          if any("\n" in v or "\r" in v for v in values.values()):
+            raise SystemExit("Invalid OAuth credential format")
+          path = pathlib.Path(sys.argv[1])
+          path.write_text(json.dumps(values), encoding="utf-8")
+          path.chmod(0o600)
+          PY
+          echo "OAUTH_PAYLOAD=$payload" >> "$GITHUB_ENV"
+      - name: Transfer and activate Google OAuth
+        env:
+          VPS_HOST: ${{ secrets.VPS_HOST || '94.156.11.79' }}
+          VPS_USER: ${{ secrets.VPS_USER || 'root' }}
+        run: |
+          set -euo pipefail
+          remote_payload="/tmp/neta-google-oauth-${GITHUB_RUN_ID}.json"
+          ssh_opts="-o BatchMode=yes -o IdentitiesOnly=yes -o StrictHostKeyChecking=yes -o ConnectTimeout=30"
+          scp $ssh_opts "$OAUTH_PAYLOAD" "$VPS_USER@$VPS_HOST:$remote_payload"
+          ssh $ssh_opts "$VPS_USER@$VPS_HOST" "sudo chmod 0600 '$remote_payload' && sudo python3 - '$remote_payload'" <<'PY'
+          import json, os, pathlib, re, stat, subprocess, sys, tempfile, urllib.request
+          secret_file = pathlib.Path(sys.argv[1])
+          env_file = pathlib.Path("/etc/neta/neta.env")
+          upstream_file = pathlib.Path("/etc/nginx/neta-upstream.conf")
+          original = env_file.read_bytes()
+          original_mode = stat.S_IMODE(env_file.stat().st_mode)
+          try:
+              values = json.loads(secret_file.read_text(encoding="utf-8"))
+              updates = {"GOOGLE_AUTH_ENABLED": "true", **values}
+              lines = []
+              seen = set()
+              for line in original.decode("utf-8").splitlines(keepends=True):
+                  key = line.partition("=")[0]
+                  if key in updates:
+                      if key not in seen:
+                          lines.append(f"{key}={updates[key]}\n")
+                          seen.add(key)
+                  else:
+                      lines.append(line)
+              for key, value in updates.items():
+                  if key not in seen:
+                      lines.append(f"{key}={value}\n")
+              fd, temp_name = tempfile.mkstemp(prefix=".neta.env.oauth.", dir=str(env_file.parent))
+              with os.fdopen(fd, "w", encoding="utf-8") as handle:
+                  handle.writelines(lines)
+                  handle.flush()
+                  os.fsync(handle.fileno())
+              os.chmod(temp_name, original_mode)
+              os.replace(temp_name, env_file)
+              match = re.search(r"127\.0\.0\.1:(\d+)", upstream_file.read_text(encoding="utf-8"))
+              if not match:
+                  raise RuntimeError("Could not identify active Neta slot")
+              port = match.group(1)
+              unit = f"neta-slot@{port}.service"
+              subprocess.run(["systemctl", "restart", unit], check=True, timeout=90)
+              subprocess.run(["systemctl", "is-active", "--quiet", unit], check=True, timeout=15)
+              with urllib.request.urlopen(f"http://127.0.0.1:{port}/api/v1/auth-status", timeout=15) as response:
+                  status = json.load(response)
+              if status.get("google") is not True:
+                  raise RuntimeError("Neta auth-status did not report Google enabled")
+              print(f"Google OAuth enabled and verified on active Neta slot {port}")
+          except Exception:
+              env_file.write_bytes(original)
+              os.chmod(env_file, original_mode)
+              match = re.search(r"127\.0\.0\.1:(\d+)", upstream_file.read_text(encoding="utf-8"))
+              if match:
+                  subprocess.run(["systemctl", "restart", f"neta-slot@{match.group(1)}.service"], check=False, timeout=90)
+              raise
+          finally:
+              secret_file.unlink(missing_ok=True)
+          PY
+      - name: Remove temporary credentials
+        if: always()
+        run: rm -f "$OAUTH_PAYLOAD" "$HOME/.ssh/id_ed25519"
