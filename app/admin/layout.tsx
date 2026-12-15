@@ -7,8 +7,8 @@ export const dynamic = "force-dynamic";
 
 export default async function AdminLayout({ children }: { children: React.ReactNode }) {
   const user = await getAppUser();
-  if (!user) redirect("/giris?rol=business&sonra=%2Fadmin");
-  if (!(await isAdmin(user))) redirect("/panel");
+  if (!user) redirect("/yonetici-giris");
+  if (!(await isAdmin(user))) redirect("/yonetici-giris");
   if (adminAccessConfigured() && !(await hasAdminAccess(user.userId))) {
     redirect("/yonetici-giris");
   }
