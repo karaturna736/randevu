@@ -9,6 +9,7 @@ import { Busy } from "./common";
 type AdminAccessResponse = { error?: string };
 
 export default function AdminLock() {
+  const [email, setEmail] = useState("");
   const [password, setPassword] = useState("");
   const [error, setError] = useState("");
   const [busy, setBusy] = useState(false);
@@ -18,10 +19,10 @@ export default function AdminLock() {
     setBusy(true);
     setError("");
     try {
-      const response = await fetch("/api/admin-access", {
+      const response = await fetch("/api/admin-login", {
         method: "POST",
         headers: { "Content-Type": "application/json" },
-        body: JSON.stringify({ password }),
+        body: JSON.stringify({ email, password }),
       });
       const data = (await response.json().catch(() => ({}))) as AdminAccessResponse;
       if (!response.ok) throw new Error(data.error || "Giriş doğrulanamadı.");
@@ -43,10 +44,14 @@ export default function AdminLock() {
             <div>
               <span className="eyebrow">NETA · YÖNETİCİ KİLİDİ</span>
               <h1>Yönetim merkezini açın.</h1>
-              <p className="muted">Google ile yetkili hesabınıza giriş yaptıktan sonra yalnızca sizin bildiğiniz ikinci şifre istenir.</p>
+              <p className="muted">Yetkili yönetici e-posta adresiniz ve yönetici şifrenizle giriş yapın.</p>
             </div>
           </div>
           <form className="form-stack margin-top" onSubmit={submit}>
+            <label className="field">
+              <span>E-posta</span>
+              <Input type="email" autoComplete="username" required maxLength={254} value={email} onChange={(e) => setEmail(e.target.value)} />
+            </label>
             <label className="field">
               <span>Yönetici şifresi</span>
               <Input
@@ -55,13 +60,12 @@ export default function AdminLock() {
                 minLength={12}
                 maxLength={256}
                 required
-                autoFocus
                 value={password}
                 onChange={(e) => setPassword(e.target.value)}
               />
             </label>
             {error && <p className="error-message" role="alert">{error}</p>}
-            <button className="button primary full" disabled={busy || password.length < 12}>
+            <button className="button primary full" disabled={busy || !email || password.length < 12}>
               {busy ? <Busy /> : <KeyRound size={17} />} Yönetim merkezini aç
             </button>
           </form>
